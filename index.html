@@ -845,7 +845,8 @@
     <div class="analyzing-steps">
       <div class="analyzing-step" id="astep-decode">音声データのデコード</div>
       <div class="analyzing-step" id="astep-dsp">ビート・BPM・構成の解析</div>
-      <div class="analyzing-step" id="astep-ai">花火演出と歌詞の設計（AI）</div>
+      <div class="analyzing-step" id="astep-lyrics">歌詞の検索（見つからなければAI読取）</div>
+      <div class="analyzing-step" id="astep-ai">花火の配色・演出の設計（AI）</div>
     </div>
     <div class="analyzing-meta">
       <span id="analyzing-note">完了後に自動で開演します</span>
@@ -1967,7 +1968,7 @@
     calloutTimer = setTimeout(() => el.classList.remove('visible'), 3100);
   }
 
-  function launchShell(type, xO = null, yO = null, zO = null, pIdx = null, scale = 1.0, fO = null, act = null, tech = null) {
+  function launchShell(type, xO = null, yO = null, zO = null, pIdx = null, scale = 1.0, fO = null, act = null, tech = null, customPal = null) {
     if (type === 'tiger_tail') { launchTigerTail(); if (act) showCallout(act, TECH_INFO.tiger_tail.name, tech || TECH_INFO.tiger_tail.tech); return; }
     if (type === 'niagara') { launchNiagara(); if (act) showCallout(act, TECH_INFO.niagara.name, tech || TECH_INFO.niagara.tech); return; }
     if (type === 'starmine') { launchStarmine(scale); if (act) showCallout(act, TECH_INFO.starmine.name, tech || TECH_INFO.starmine.tech); return; }
@@ -1975,7 +1976,7 @@
     const bx = xO !== null ? xO : bargeXPositions[Math.floor(Math.random()*bargeXPositions.length)] + (Math.random()-0.5)*8;
     const bz = zO !== null ? zO : -24 + (Math.random()-0.5)*20;
     const ty = yO !== null ? yO : (82 + Math.random()*42);
-    const pal = PALETTES[pIdx !== null ? (pIdx % PALETTES.length) : Math.floor(Math.random()*PALETTES.length)];
+    const pal = (customPal && typeof customPal.c1 === 'number') ? customPal : PALETTES[pIdx !== null ? (((pIdx % PALETTES.length) + PALETTES.length) % PALETTES.length) : Math.floor(Math.random()*PALETTES.length)];
     const fuse = fO !== null ? fO : (1.12 + (ty - 76)*0.006);
     const grav = 30.0, vy0 = (ty + 0.5*grav*fuse*fuse) / fuse;
     activeShells.push({ type, x: bx, y: 1.5, z: bz, vx: (Math.random()-0.5)*4.2, vy: vy0, vz: (Math.random()-0.5)*3, grav, age: 0, fuse, pal, scale, seed: Math.random()*100, act, tech });
@@ -2606,7 +2607,85 @@
     return { base64: arrayBufferToBase64(wavBuf), mimeType: 'audio/wav', sizeMB: wavBuf.byteLength / (1024 * 1024) };
   }
 
-  async function enrichWithGeminiAPI(file, dspResult, audioBuffer) {
+  function parseHexColor(val, fallback) {
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (typeof val !== 'string') return fallback;
+    const clean = val.trim().replace(/^#/, '');
+    if (/^[0-9a-fA-F]{6}$/.test(clean)) return parseInt(clean, 16);
+    if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+      return parseInt(clean.split('').map(ch => ch + ch).join(''), 16);
+    }
+    return fallback;
+  }
+  function normalizeCustomPalette(obj, fallbackIdx = 0) {
+    if (!obj || typeof obj !== 'object') return null;
+    const fb = PALETTES[((fallbackIdx % PALETTES.length) + PALETTES.length) % PALETTES.length];
+    if (!obj.c1 && !obj.c2 && !obj.c3) return null;
+    return {
+      name: 'AIカスタム配色',
+      c1: parseHexColor(obj.c1, fb.c1),
+      c2: parseHexColor(obj.c2, fb.c2),
+      c3: parseHexColor(obj.c3, fb.c3)
+    };
+  }
+  function parseLrcText(lrcText, duration) {
+    const rows = [];
+    const lines = String(lrcText || '').split(/\r?\n/);
+    const re = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g;
+    for (const line of lines) {
+      const times = [];
+      let m;
+      re.lastIndex = 0;
+      while ((m = re.exec(line)) !== null) {
+        const min = parseInt(m[1], 10);
+        const sec = parseInt(m[2], 10);
+        const ms = m[3] ? parseInt(m[3].padEnd(3, '0'), 10) : 0;
+        times.push(min * 60 + sec + ms / 1000);
+      }
+      const text = line.replace(re, '').trim();
+      if (!text || times.length === 0) continue;
+      for (const t of times) rows.push({ s: t, text });
+    }
+    rows.sort((a, b) => a.s - b.s);
+    return rows.map((r, i) => {
+      const nextS = (i < rows.length - 1) ? rows[i + 1].s : Math.min(duration || (r.s + 4.5), r.s + 5.0);
+      return { s: Number(r.s.toFixed(2)), e: Number(Math.max(r.s + 1.0, Math.min(nextS, r.s + 6.5)).toFixed(2)), text: r.text };
+    });
+  }
+  async function fetchLyricsFromLRCLIB(filename, duration) {
+    try {
+      const base = String(filename || '')
+        .replace(/\.[^.]+$/, '')
+        .replace(/\([^)]*\)|\[[^\]]*\]|【[^】]*】/g, ' ')
+        .replace(/[_]+/g, ' ')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+      if (base.length < 2) return null;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const url = `https://lrclib.net/api/search?q=${encodeURIComponent(base)}`;
+      const res = await fetch(url, { signal: controller.signal });
+      clearTimeout(timer);
+      if (!res.ok) return null;
+      const list = await res.json();
+      if (!Array.isArray(list) || list.length === 0) return null;
+      const withSynced = list.filter(x => x && typeof x.syncedLyrics === 'string' && x.syncedLyrics.trim().length > 10);
+      if (withSynced.length === 0) return null;
+      withSynced.sort((a, b) => {
+        const da = Math.abs((a.duration || duration) - duration);
+        const db = Math.abs((b.duration || duration) - duration);
+        return da - db;
+      });
+      const best = withSynced[0];
+      if (best.duration && duration && Math.abs(best.duration - duration) > 15) return null;
+      const parsed = parseLrcText(best.syncedLyrics, duration);
+      return parsed.length > 0 ? { lyrics: parsed, trackName: best.trackName || '', artistName: best.artistName || '' } : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function enrichWithGeminiAPI(file, dspResult, audioBuffer, foundLyrics = null) {
     if (!hasGeminiKey()) return null;
     let b64 = '';
     let mimeType = file.type || (file.name.toLowerCase().endsWith('.wav') ? 'audio/wav' : 'audio/mpeg');
@@ -2650,9 +2729,15 @@
       '- tiger_tail (虎の尾: 駆け上がる上昇光跡) / niagara (ナイアガラ: 水辺を覆う光の滝)',
       '- starmine (スターマイン: 怒涛の連続速射・サビやフィナーレ専用)',
       '',
-      '【色パレット (pal / paletteIndex)】',
-      '0=紅桜→蒼空（情熱と切なさ）, 1=黄金錦冠（王道・荘厳）, 2=翡翠→銀閃（透明感・疾走）, 3=紫苑→金花（夜気・神秘）,',
-      '4=蒼氷→紅蓮（対比・緊迫）, 5=檸檬→桃色（祝祭・高揚）, 6=白菊→琥珀（静謐・郷愁）, 7=瑠璃→翡翠（清涼・希望）',
+      '【個別配色 (c1, c2, c3 — 必須の#RRGGBBカラーコード)】',
+      '- 固定パレットに縛られず、楽曲の季節・感情・歌詞・音色に合わせて1発ごと・1章ごとに自由な3色（#RRGGBB）を指定してください。',
+      '  - c1: 中心・開き始めの色（例: "#ff5c8a"）',
+      '  - c2: 外周・変化後の色（例: "#38bdf8"）',
+      '  - c3: 閃光・余韻・点滅の色（例: "#fff1c1"）',
+      '- 互換のため pal / paletteIndex (0〜7) も併記してください。',
+      (foundLyrics && foundLyrics.length > 0)
+        ? `【既存歌詞（DB取得済み・再出力不要、この歌詞の意味と感情に合わせて配色と演出を設計してください）】\n${foundLyrics.slice(0, 32).map(l => `[${l.s.toFixed(1)}s] ${l.text}`).join('\n')}`
+        : '',
       '',
       '【演出設計の鉄則】',
       '1. sections: 0秒から曲末まで隙間や重複なく分割（5〜10章）。INTRO/VERSE/PRE-CHORUS/CHORUS/BRIDGE/CLIMAX/OUTROなど展開に応じてlabelを「CHORUS — 情景や展開を端的に表す短い日本語」で記述。色パレットは章ごとに感情変化に合わせて切り替え、同じ色ばかり続けないこと。',
@@ -2691,9 +2776,12 @@
                 start: { type: 'NUMBER' },
                 end: { type: 'NUMBER' },
                 label: { type: 'STRING' },
-                paletteIndex: { type: 'INTEGER' }
+                paletteIndex: { type: 'INTEGER' },
+                c1: { type: 'STRING' },
+                c2: { type: 'STRING' },
+                c3: { type: 'STRING' }
               },
-              required: ['start', 'end', 'label', 'paletteIndex']
+              required: ['start', 'end', 'label', 'paletteIndex', 'c1', 'c2', 'c3']
             }
           },
           lyrics: {
@@ -2719,11 +2807,14 @@
                   enum: ['chrysanthemum','peony','kamuro','gin_kamuro','shiniri','mie_shin','jisashiki','senrin','saturn','star_pattern','heart_pattern','tiger_tail','niagara','starmine']
                 },
                 pal: { type: 'INTEGER' },
+                c1: { type: 'STRING' },
+                c2: { type: 'STRING' },
+                c3: { type: 'STRING' },
                 scale: { type: 'NUMBER' },
                 act: { type: 'STRING' },
                 tech: { type: 'STRING' }
               },
-              required: ['t', 'type', 'pal', 'scale', 'act', 'tech']
+              required: ['t', 'type', 'pal', 'c1', 'c2', 'c3', 'scale', 'act', 'tech']
             }
           }
         },
@@ -2875,6 +2966,7 @@
   const analyzingElapsed = document.getElementById('analyzing-elapsed');
   const aStepDecode = document.getElementById('astep-decode');
   const aStepDsp = document.getElementById('astep-dsp');
+  const aStepLyrics = document.getElementById('astep-lyrics');
   const aStepAi = document.getElementById('astep-ai');
   const analyzingTipEl = document.getElementById('analyzing-tip-text');
   const analyzingFireBtn = document.getElementById('analyzing-fire-btn');
@@ -2942,6 +3034,7 @@
     analyzingBar.style.width = '12%';
     setStepState(aStepDecode, 'active');
     setStepState(aStepDsp, '');
+    setStepState(aStepLyrics, '');
     setStepState(aStepAi, '');
     analyzingTipIdx = Math.floor(Math.random() * ANALYZING_TIPS.length);
     analyzingTipEl.textContent = ANALYZING_TIPS[analyzingTipIdx];
@@ -3002,27 +3095,70 @@
       let finalSections = dsp.sections;
       let finalChoreo = dsp.choreo;
       let finalLyrics = [];
+      let lyricsSource = '';
       let modeLabel = `ローカルDSP完全同期 (BPM ${dsp.bpm})`;
       setStepState(aStepDsp, 'done');
 
+      // Step 2.5: まず公開同期歌詞DB (LRCLIB) を検索。なければ後段のAIが音源から直接読み取る
+      setStepState(aStepLyrics, 'active');
+      updateAnalyzing('歌詞を検索しています', 52, '見つからない場合はAIが音源から読み取ります');
+      const lrcHit = await fetchLyricsFromLRCLIB(f.name, songDuration);
+      if (lrcHit && Array.isArray(lrcHit.lyrics) && lrcHit.lyrics.length > 0) {
+        finalLyrics = lrcHit.lyrics;
+        lyricsSource = 'DB取得';
+        setStepState(aStepLyrics, 'done');
+      } else {
+        setStepState(aStepLyrics, hasGeminiKey() ? 'active' : 'skipped');
+      }
+
       if (hasGeminiKey()) {
         setStepState(aStepAi, 'active');
-        updateAnalyzing('花火演出と歌詞を設計しています', 68, `${GEMINI_MODEL} で楽曲を解析中`);
-        statusEl.textContent = `演出・歌詞解析中: ${f.name}...`;
+        updateAnalyzing(
+          lyricsSource ? '歌詞に合わせて配色と花火を設計しています' : '歌詞読取と個別配色を設計しています',
+          72,
+          `${GEMINI_MODEL} で個別HEXカラーを設計中`
+        );
+        statusEl.textContent = `演出・配色解析中: ${f.name}...`;
         try {
-          const ai = await enrichWithGeminiAPI(f, dsp, decoded);
+          const ai = await enrichWithGeminiAPI(f, dsp, decoded, lyricsSource ? finalLyrics : null);
           if (ai) {
-            if (Array.isArray(ai.sections) && ai.sections.length > 0) finalSections = ai.sections;
-            if (Array.isArray(ai.lyrics) && ai.lyrics.length > 0) finalLyrics = ai.lyrics;
+            if (Array.isArray(ai.sections) && ai.sections.length > 0) {
+              finalSections = ai.sections.map(s => {
+                const pIdx = Number.isInteger(s.paletteIndex)
+                  ? ((s.paletteIndex % PALETTES.length) + PALETTES.length) % PALETTES.length
+                  : 0;
+                return {
+                  ...s,
+                  paletteIndex: pIdx,
+                  customPal: normalizeCustomPalette(s, pIdx)
+                };
+              });
+              // 曲全体のベース打ち上げ(dsp.choreo)にも、AIが決めた章の個別色(c1/c2/c3)を反映
+              finalChoreo = finalChoreo.map(c => {
+                const sec = finalSections.find(s => c.t >= s.start && c.t < s.end) || finalSections[finalSections.length - 1];
+                return sec ? { ...c, pal: sec.paletteIndex, customPal: sec.customPal || null } : c;
+              });
+            }
+            if (!lyricsSource) {
+              if (Array.isArray(ai.lyrics) && ai.lyrics.length > 0) {
+                finalLyrics = ai.lyrics;
+                lyricsSource = 'AI読取';
+                setStepState(aStepLyrics, 'done');
+              } else {
+                setStepState(aStepLyrics, 'skipped');
+              }
+            }
             if (Array.isArray(ai.highlights) && ai.highlights.length > 0) {
               const validTypes = new Set(['chrysanthemum','peony','kamuro','gin_kamuro','shiniri','mie_shin','jisashiki','senrin','saturn','star_pattern','heart_pattern','tiger_tail','niagara','starmine']);
               ai.highlights.forEach(h => {
                 if (!h || typeof h.t !== 'number' || !validTypes.has(h.type)) return;
                 const noFuse = (h.type === 'tiger_tail' || h.type === 'niagara' || h.type === 'starmine');
+                const pIdx = Number.isInteger(h.pal) ? ((h.pal % PALETTES.length) + PALETTES.length) % PALETTES.length : 1;
                 finalChoreo.push({
                   t: h.t, type: h.type, x: noFuse ? 0 : (Math.random() - 0.5) * 90,
                   y: h.type === 'niagara' ? 78 : (noFuse ? 0 : 108),
-                  pal: Number.isInteger(h.pal) ? ((h.pal % PALETTES.length) + PALETTES.length) % PALETTES.length : 1,
+                  pal: pIdx,
+                  customPal: normalizeCustomPalette(h, pIdx),
                   scale: Math.min(1.6, Math.max(0.8, h.scale || 1.32)),
                   fuse: noFuse ? 0.05 : 1.18,
                   act: h.act || 'AI HIGHLIGHT', tech: h.tech || ''
@@ -3030,7 +3166,8 @@
               });
               finalChoreo.sort((a, b) => a.t - b.t);
             }
-            modeLabel = `Gemini AI + DSP同期 (${finalLyrics.length}歌詞・${finalChoreo.length}発)`;
+            const lyrLabel = lyricsSource ? `${finalLyrics.length}歌詞(${lyricsSource})` : '歌詞なし';
+            modeLabel = `Gemini AI個別配色 + DSP (${lyrLabel}・${finalChoreo.length}発)`;
           }
         } catch (aiErr) {
           console.warn('Gemini enrichment skipped:', aiErr);
@@ -3127,7 +3264,7 @@
         const c = CHOREOGRAPHY[i];
         if (t >= Math.max(0, c.t - c.fuse)) {
           firedFlags[i] = 1;
-          launchShell(c.type, c.x, c.y, -24, c.pal, c.scale, c.fuse, c.act || null, c.tech || null);
+          launchShell(c.type, c.x, c.y, -24, c.pal, c.scale, c.fuse, c.act || null, c.tech || null, c.customPal || null);
         }
       }
     }
