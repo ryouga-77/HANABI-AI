@@ -933,8 +933,123 @@
       bgmGain.connect(masterGain);
 
       sfxGain = audioCtx.createGain();
-      sfxGain.gain.value = sfxEnabled ? 0.6 : 0.0;
-      sfxGain.connect(masterGain);
+      sfxGain.gain.value = sfxEnabled ? 0.72 : 0.0;
+
+      // === Omagari River-Valley Hyper-Realistic Acoustic Chain ===
+      // 1) EQ: Low-end boost (+9.5 dB) & high-end air-absorption cut (-9 dB)
+      const sfxLowBoost = audioCtx.createBiquadFilter();
+      sfxLowBoost.type = 'lowshelf';
+      sfxLowBoost.frequency.value = 95;
+      sfxLowBoost.gain.value = 9.5;
+
+      const sfxHighCut = audioCtx.createBiquadFilter();
+      sfxHighCut.type = 'highshelf';
+      sfxHighCut.frequency.value = 2600;
+      sfxHighCut.gain.value = -9.0;
+
+      const sfxAirLP = audioCtx.createBiquadFilter();
+      sfxAirLP.type = 'lowpass';
+      sfxAirLP.frequency.value = 4800;
+      sfxAirLP.Q.value = 0.6;
+
+      // Gentle limiter so heavy bass + reverb + delay never digitally clip
+      const sfxLimiter = audioCtx.createDynamicsCompressor();
+      sfxLimiter.threshold.value = -10;
+      sfxLimiter.knee.value = 18;
+      sfxLimiter.ratio.value = 6;
+      sfxLimiter.attack.value = 0.008;
+      sfxLimiter.release.value = 0.28;
+      sfxLimiter.connect(masterGain);
+
+      sfxGain.connect(sfxLowBoost);
+      sfxLowBoost.connect(sfxHighCut);
+      sfxHighCut.connect(sfxAirLP);
+
+      // 2) Dry path with subtle stereo L/R offset (Haas effect: L=8ms, R=38ms)
+      const dryMerger = audioCtx.createChannelMerger(2);
+      const dryDelayL = audioCtx.createDelay(0.2);
+      const dryDelayR = audioCtx.createDelay(0.2);
+      dryDelayL.delayTime.value = 0.008;
+      dryDelayR.delayTime.value = 0.038;
+      const dryGain = audioCtx.createGain();
+      dryGain.gain.value = 0.72;
+      sfxAirLP.connect(dryDelayL);
+      sfxAirLP.connect(dryDelayR);
+      dryDelayL.connect(dryMerger, 0, 0);
+      dryDelayR.connect(dryMerger, 0, 1);
+      dryMerger.connect(dryGain);
+      dryGain.connect(sfxLimiter);
+
+      // 3) Huge Stereo Outdoor Valley Convolver Reverb (4.8s, darkened mountain ridge tail)
+      const rvSr = audioCtx.sampleRate;
+      const rvLen = Math.floor(rvSr * 4.8);
+      const rvBuf = audioCtx.createBuffer(2, rvLen, rvSr);
+      for (let ch = 0; ch < 2; ch++) {
+        const chData = rvBuf.getChannelData(ch);
+        let lpState = 0;
+        for (let i = 0; i < rvLen; i++) {
+          const t = i / rvLen;
+          // Darker, slower decay simulating wide river valley + hills
+          const env = Math.pow(1 - t, 2.35) * (0.35 + 0.65 * Math.exp(-t * 3.2));
+          const white = Math.random() * 2 - 1;
+          // Progressive low-pass damping over time
+          const alpha = Math.max(0.035, 0.28 * (1 - t * 0.85));
+          lpState += alpha * (white - lpState);
+          chData[i] = lpState * env * 1.1;
+        }
+        // Staggered mountain-ridge early reflections (different for L and R)
+        const refl = ch === 0 ? [0.11, 0.23, 0.39, 0.62] : [0.15, 0.29, 0.47, 0.74];
+        refl.forEach((sec, idx) => {
+          const pos = Math.floor(sec * rvSr);
+          const amp = 0.58 * Math.pow(0.7, idx);
+          for (let k = 0; k < Math.min(280, rvLen - pos); k++) {
+            chData[pos + k] += (Math.random() * 2 - 1) * amp * (1 - k / 280);
+          }
+        });
+      }
+      const valleyReverb = audioCtx.createConvolver();
+      valleyReverb.buffer = rvBuf;
+      const rvWet = audioCtx.createGain();
+      rvWet.gain.value = 0.95;
+      const rvLP = audioCtx.createBiquadFilter();
+      rvLP.type = 'lowpass';
+      rvLP.frequency.value = 1850;
+      sfxAirLP.connect(valleyReverb);
+      valleyReverb.connect(rvLP);
+      rvLP.connect(rvWet);
+      rvWet.connect(sfxLimiter);
+
+      // 4) Heavy Ping-Pong Stereo Valley Echo Delay (L: 420ms, R: 630ms, warm feedback)
+      const echoL = audioCtx.createDelay(1.5);
+      const echoR = audioCtx.createDelay(1.5);
+      echoL.delayTime.value = 0.42;
+      echoR.delayTime.value = 0.63;
+      const echoFBL = audioCtx.createGain();
+      const echoFBR = audioCtx.createGain();
+      echoFBL.gain.value = 0.56;
+      echoFBR.gain.value = 0.52;
+      const echoLPL = audioCtx.createBiquadFilter();
+      const echoLPR = audioCtx.createBiquadFilter();
+      echoLPL.type = 'lowpass'; echoLPL.frequency.value = 1150;
+      echoLPR.type = 'lowpass'; echoLPR.frequency.value = 920;
+      const echoWet = audioCtx.createGain();
+      echoWet.gain.value = 0.62;
+      const echoMerger = audioCtx.createChannelMerger(2);
+
+      // Staggered feed into L & R delay lines
+      sfxAirLP.connect(echoL);
+      echoL.connect(echoLPL);
+      echoLPL.connect(echoFBL);
+      echoFBL.connect(echoR); // ping -> R
+
+      echoR.connect(echoLPR);
+      echoLPR.connect(echoFBR);
+      echoFBR.connect(echoL); // pong -> L
+
+      echoLPL.connect(echoMerger, 0, 0);
+      echoLPR.connect(echoMerger, 0, 1);
+      echoMerger.connect(echoWet);
+      echoWet.connect(sfxLimiter);
 
       analyser = audioCtx.createAnalyser();
       analyser.fftSize = 256; analyser.smoothingTimeConstant = 0.7;
@@ -975,12 +1090,12 @@
     const delay = 0.045 + size * 0.035; // slight acoustic valley delay
     const osc = audioCtx.createOscillator(), g = audioCtx.createGain();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(84 / Math.pow(Math.max(0.6, size), 0.25), now + delay);
-    osc.frequency.exponentialRampToValueAtTime(20, now + delay + 0.72 * size);
+    osc.frequency.setValueAtTime(76 / Math.pow(Math.max(0.6, size), 0.25), now + delay);
+    osc.frequency.exponentialRampToValueAtTime(18, now + delay + 0.92 * size);
     g.gain.setValueAtTime(0.001, now + delay);
     g.gain.linearRampToValueAtTime(Math.min(0.36 * size, 0.5), now + delay + 0.018);
     g.gain.exponentialRampToValueAtTime(0.0008, now + delay + 0.85 * size);
-    osc.connect(g); g.connect(sfxGain); osc.start(now + delay); osc.stop(now + delay + 0.9 * size);
+    osc.connect(g); g.connect(sfxGain); osc.start(now + delay); osc.stop(now + delay + 1.05 * size);
 
     const n = audioCtx.createBufferSource(); n.buffer = noiseBuffer;
     const lp = audioCtx.createBiquadFilter(); lp.type = 'lowpass';
