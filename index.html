@@ -920,6 +920,96 @@
     showCallout('GRAND FINALE', '終演 — 雄物川の余韻', 'また次の夏に');
   });
 
+  // === 花火会場の音響（楽曲用）: EQ → コンプ → 直接音＋PA塔ディレイ＋残響＋対岸エコー → リミッター ===
+  function makeVenueIR(seconds) {
+    const sr = audioCtx.sampleRate, len = Math.floor(sr * seconds);
+    const buf = audioCtx.createBuffer(2, len, sr);
+    // 観覧席・堤防・川面からの初期反射 [秒, 強さ]（左右で別）
+    const early = [
+      [[0.021,.50],[0.057,.38],[0.094,.30],[0.163,.24],[0.262,.18],[0.405,.12]],
+      [[0.029,.46],[0.068,.36],[0.112,.28],[0.188,.22],[0.301,.16],[0.468,.11]]
+    ];
+    for (let ch = 0; ch < 2; ch++) {
+      const d = buf.getChannelData(ch);
+      let lp = 0;
+      for (let i = 0; i < len; i++) {
+        const t = i / sr;
+        const a = 0.08 + 0.5 * Math.exp(-t * 2.4); // 後の残響ほど高域が減る
+        lp += a * (Math.random() * 2 - 1 - lp);
+        d[i] = lp * Math.min(1, t / 0.06) * Math.exp(-t * 2.1) * (1 - i / len);
+      }
+      early[ch].forEach(([sec, amp]) => {
+        const pos = Math.floor(sec * sr);
+        for (let k = 0; k < 160 && pos + k < len; k++) d[pos + k] += (Math.random() * 2 - 1) * amp * (1 - k / 160);
+      });
+    }
+    return buf;
+  }
+
+  function buildVenuePA(input, output) {
+    const gain = v => { const g = audioCtx.createGain(); g.gain.value = v; return g; };
+    // lowpass / highpass の Q は dB 指定（-3 = 素直な特性）
+    const filt = (type, freq, q = 0, db = 0) => {
+      const f = audioCtx.createBiquadFilter();
+      f.type = type; f.frequency.value = freq; f.Q.value = q; f.gain.value = db;
+      return f;
+    };
+    const delay = sec => { const d = audioCtx.createDelay(2); d.delayTime.value = sec; return d; };
+    const pan = v => {
+      if (!audioCtx.createStereoPanner) return gain(1);
+      const n = audioCtx.createStereoPanner(); n.pan.value = v; return n;
+    };
+    const comp = (threshold, knee, ratio, attack, release) => {
+      const c = audioCtx.createDynamicsCompressor();
+      Object.entries({ threshold, knee, ratio, attack, release }).forEach(([k, v]) => { c[k].value = v; });
+      return c;
+    };
+    const chain = (...nodes) => nodes.reduce((a, b) => { a.connect(b); return b; });
+
+    const limiter = comp(-4, 0, 20, 0.002, 0.15);
+    limiter.connect(output);
+
+    // 1) EQ
+    const air = filt('lowpass', 8500, -3);       // 距離による超高域ロス
+    // 2) コンプ（会場PAの音圧感）
+    const bus = gain(0.68);                      // コンプの自動メイクアップ分を調整
+    chain(input,
+      filt('highpass', 45, -3),                  // 超低域カット
+      filt('lowshelf', 120, 0, 3),               // 屋外ウーファーと地面反射の量感
+      filt('peaking', 320, 1.0, -2.5),           // こもりを整理
+      filt('peaking', 1900, 0.9, 2.5),           // ホーンスピーカーの張り出し
+      filt('highshelf', 4500, 0, -7),            // 空気吸収（大会場の高音減衰）
+      air,
+      comp(-18, 8, 3, 0.012, 0.22),
+      bus);
+
+    // 風で高域がゆっくり揺れる
+    const wind = audioCtx.createOscillator();
+    wind.frequency.value = 0.13;
+    chain(wind, gain(900), air.frequency);
+    wind.start();
+
+    // 直接音（字幕・花火とのズレを出さないため遅らせない）
+    chain(bus, gain(0.82), limiter);
+
+    // 3) リバーブ（プリディレイ 45ms）
+    const verb = audioCtx.createConvolver();
+    verb.buffer = makeVenueIR(3.2);
+    chain(bus, filt('highpass', 220, -3), delay(0.045), verb, filt('lowpass', 4200, -3), gain(0.7), limiter);
+
+    // 4) 離れたPA塔から遅れて届く音 [秒, 左右, 音量, 高域上限]
+    [[0.118,-0.65,0.22,4200],[0.197,0.70,0.16,3200],[0.311,-0.25,0.11,2400]].forEach(([sec, p, lv, cut]) => {
+      chain(bus, delay(sec), filt('lowpass', cut, -3), gain(lv), pan(p), limiter);
+    });
+
+    // 5) 対岸・山からのやまびこ（左右ピンポン）
+    const eL = delay(0.52), eR = delay(0.79);
+    const lpL = filt('lowpass', 2100, -3), lpR = filt('lowpass', 1600, -3);
+    chain(bus, gain(0.2), filt('highpass', 250, -3), eL, lpL, gain(0.3), eR, lpR, gain(0.3), eL);
+    chain(lpL, pan(-0.85), limiter);
+    chain(lpR, pan(0.85), limiter);
+  }
+
   function initAudio() {
     if (!audioCtx) {
       const AC = window.AudioContext || window.webkitAudioContext;
@@ -930,7 +1020,7 @@
 
       bgmGain = audioCtx.createGain();
       bgmGain.gain.value = bgmEnabled ? 0.94 : 0.0;
-      bgmGain.connect(masterGain);
+      buildVenuePA(bgmGain, masterGain); // 内蔵曲・読み込んだ音源の両方に適用
 
       sfxGain = audioCtx.createGain();
       sfxGain.gain.value = sfxEnabled ? 0.72 : 0.0;
@@ -1068,7 +1158,7 @@
       const d = noiseBuffer.getChannelData(0);
       for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
     }
-    if (audioCtx.state === 'suspended') audioCtx.resume();
+    if (audioCtx.state !== 'running') audioCtx.resume();
   }
 
   function playLaunchSFX(size = 1) {
@@ -2435,7 +2525,7 @@
   function fmt(s){ s=Math.max(0,Math.floor(s)); return `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`; }
   function toast(m){ const t=document.getElementById('toast'); t.textContent=m; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'),2600); }
   const playPauseBtn = document.getElementById('play-pause-btn');
-  function setPlaying(s){ initAudio(); isPlaying = s; playPauseBtn.textContent = s ? '一時停止' : '再生'; if(s) songAudio.play().catch(()=>{}); else songAudio.pause(); }
+  function setPlaying(s){ initAudio(); if (s && songAudio.ended) { songAudio.currentTime = 0; resetFlags(0); } isPlaying = s; playPauseBtn.textContent = s ? '一時停止' : '再生'; if(s) songAudio.play().catch(()=>{}); else songAudio.pause(); }
 
   document.getElementById('start-show-btn').addEventListener('click', () => {
     document.getElementById('start-overlay').classList.add('hidden');
@@ -2443,7 +2533,7 @@
   });
   playPauseBtn.addEventListener('click', () => setPlaying(!isPlaying));
   document.getElementById('toggle-bgm').addEventListener('click', e => { initAudio(); bgmEnabled=!bgmEnabled; if(bgmGain) bgmGain.gain.setTargetAtTime(bgmEnabled?0.94:0,audioCtx.currentTime,0.06); e.currentTarget.classList.toggle('active',bgmEnabled); });
-  document.getElementById('toggle-sfx').addEventListener('click', e => { initAudio(); sfxEnabled=!sfxEnabled; if(sfxGain) sfxGain.gain.setTargetAtTime(sfxEnabled?0.6:0,audioCtx.currentTime,0.06); e.currentTarget.classList.toggle('active',sfxEnabled); });
+  document.getElementById('toggle-sfx').addEventListener('click', e => { initAudio(); sfxEnabled=!sfxEnabled; if(sfxGain) sfxGain.gain.setTargetAtTime(sfxEnabled?0.72:0,audioCtx.currentTime,0.06); e.currentTarget.classList.toggle('active',sfxEnabled); });
   let lyricsEnabled = true;
   const DOF_PRESETS = [
     { label: 'F1.4', aperture: 1.0,  desc: '開放単焦点・強いボケ' },
@@ -2510,6 +2600,7 @@
     { s: 156.8, e: 162.8, text: 'また会えると 信じている' }
   ];
   const lyricEl = document.getElementById('lyric-telop');
+  const LYRIC_LEAD = 0.6; // 字幕を早く出す秒数
   let lastLyricText = '';
   document.getElementById('hide-ui').addEventListener('click', () => { setMenuOpen(false); document.body.classList.add('ui-hidden'); });
   // ハンバーガーメニュー制御
@@ -3070,7 +3161,7 @@
 
   document.getElementById('audio-file-input').addEventListener('change', e => {
     setMenuOpen(false);
-    const f = e.target.files[0]; if (f) handleAudioFile(f);
+    const f = e.target.files[0]; e.target.value = ''; if (f) handleAudioFile(f);
   });
 
   const analyzingOverlay = document.getElementById('analyzing-overlay');
@@ -3188,6 +3279,8 @@
     const statusEl = document.getElementById('track-status');
     document.getElementById('start-overlay').classList.add('hidden');
     showAnalyzing(f.name);
+    setPlaying(false);
+    if (songAudio.src.startsWith('blob:')) URL.revokeObjectURL(songAudio.src);
     songAudio.src = URL.createObjectURL(f);
     customAudioMode = true;
     customChoreographyReady = false;
@@ -3341,6 +3434,7 @@
   const beatBars = Array.from(document.querySelectorAll('#beat-bars .beat-bar'));
   const clock = new THREE.Clock();
 
+  const camTmp = new THREE.Vector3();
   function animate() {
     requestAnimationFrame(animate);
     const dt = Math.min(clock.getDelta(), 0.05);
@@ -3356,7 +3450,7 @@
       let curText = '';
       for (let i = 0; i < LYRICS_TIMELINE.length; i++) {
         const L = LYRICS_TIMELINE[i];
-        if (t >= L.s && t < L.e) { curText = L.text; break; }
+        if (t + LYRIC_LEAD >= L.s && t + LYRIC_LEAD < L.e) { curText = L.text; break; }
       }
       if (curText !== lastLyricText) {
         lastLyricText = curText;
@@ -3379,7 +3473,7 @@
         const c = CHOREOGRAPHY[i];
         if (t >= Math.max(0, c.t - c.fuse)) {
           firedFlags[i] = 1;
-          launchShell(c.type, c.x, c.y, -24, c.pal, c.scale, c.fuse, c.act || null, c.tech || null, c.customPal || null);
+          if (t - Math.max(0, c.t - c.fuse) < 1.5) launchShell(c.type, c.x, c.y, -24, c.pal, c.scale, c.fuse, c.act || null, c.tech || null, c.customPal || null);
         }
       }
     }
@@ -3637,8 +3731,8 @@
         camera.fov = U.fov;
         camera.updateProjectionMatrix();
       } else {
-        smoothPos.lerp(new THREE.Vector3(px, py, pz), Math.min(1, dt * 2.6));
-        smoothLook.lerp(new THREE.Vector3(tx, ty, tz), Math.min(1, dt * 2.4));
+        smoothPos.lerp(camTmp.set(px, py, pz), Math.min(1, dt * 2.6));
+        smoothLook.lerp(camTmp.set(tx, ty, tz), Math.min(1, dt * 2.4));
       }
 
       camera.position.set(smoothPos.x + breathX + sx, Math.max(4.0, smoothPos.y + breathY + sy), smoothPos.z);
@@ -3717,7 +3811,7 @@
     // 5. Final ACES Filmic Composite -> Screen
     postQuad.material = compositeMat;
     // Auto-rack focus smoothly onto the fireworks burst plane (z = -24) so the foreground & distant lights melt into creamy bokeh!
-    const targetFocus = camera.position.distanceTo(new THREE.Vector3(0, 82, -24));
+    const targetFocus = camera.position.distanceTo(camTmp.set(0, 82, -24));
     compositeMat.uniforms.uFocusDist.value += (targetFocus - compositeMat.uniforms.uFocusDist.value) * Math.min(1, dt * 3.0);
     pMat.uniforms.uFocusDist.value = compositeMat.uniforms.uFocusDist.value;
     bokehLightMaterials.forEach(m => { m.uniforms.uFocusDist.value = compositeMat.uniforms.uFocusDist.value; });
